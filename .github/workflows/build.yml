@@ -1,0 +1,493 @@
+name: Build APK
+
+on:
+  workflow_dispatch:
+  push:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      - name: Create project files
+        run: |
+          mkdir -p app/src/main/java/com/example/colorclicker
+          mkdir -p app/src/main/res/xml app/src/main/res/values
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories { google(); mavenCentral(); gradlePluginPortal() }
+          }
+          dependencyResolutionManagement {
+              repositories { google(); mavenCentral() }
+          }
+          rootProject.name = 'ColorClicker'
+          include ':app'
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.5.2' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2g
+          android.useAndroidX=false
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins { id 'com.android.application' }
+          android {
+              namespace 'com.example.colorclicker'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.colorclicker'
+                  minSdk 30
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+              compileOptions {
+                  sourceCompatibility JavaVersion.VERSION_17
+                  targetCompatibility JavaVersion.VERSION_17
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <application
+                  android:label="@string/app_name"
+                  android:allowBackup="false">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true"
+                      android:theme="@android:style/Theme.Translucent.NoTitleBar">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service
+                      android:name=".ClickerService"
+                      android:exported="true"
+                      android:label="@string/app_name"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_service_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="app_name">감지클릭</string>
+              <string name="desc">화면의 지정한 색을 감지하면 자동으로 한 번 클릭합니다.</string>
+          </resources>
+          EOF
+
+          cat > app/src/main/res/xml/accessibility_service_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault"
+              android:canPerformGestures="true"
+              android:canTakeScreenshot="true"
+              android:description="@string/desc"
+              android:notificationTimeout="100" />
+          EOF
+
+          cat > app/src/main/java/com/example/colorclicker/MainActivity.java <<'EOF'
+          package com.example.colorclicker;
+
+          import android.app.Activity;
+          import android.content.Intent;
+          import android.os.Bundle;
+          import android.provider.Settings;
+          import android.widget.Toast;
+
+          public class MainActivity extends Activity {
+              @Override
+              protected void onCreate(Bundle b) {
+                  super.onCreate(b);
+                  Toast.makeText(this, "접근성에서 '감지클릭'을 켜주세요", Toast.LENGTH_LONG).show();
+                  startActivity(new Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS));
+                  finish();
+              }
+          }
+          EOF
+
+          cat > app/src/main/java/com/example/colorclicker/ClickerService.java <<'EOF'
+          package com.example.colorclicker;
+
+          import android.accessibilityservice.AccessibilityService;
+          import android.accessibilityservice.GestureDescription;
+          import android.content.Context;
+          import android.graphics.Bitmap;
+          import android.graphics.Canvas;
+          import android.graphics.Color;
+          import android.graphics.Paint;
+          import android.graphics.Path;
+          import android.graphics.PixelFormat;
+          import android.hardware.HardwareBuffer;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.view.Display;
+          import android.view.Gravity;
+          import android.view.MotionEvent;
+          import android.view.View;
+          import android.view.WindowManager;
+          import android.view.accessibility.AccessibilityEvent;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.TextView;
+
+          import java.util.function.Consumer;
+
+          public class ClickerService extends AccessibilityService {
+
+              private WindowManager wm;
+              private LinearLayout panel;
+              private WindowManager.LayoutParams plp;
+              private TextView status, msText;
+              private View swatch;
+              private Button btnStart;
+              private final Handler h = new Handler(Looper.getMainLooper());
+
+              private boolean hasColor = false, running = false;
+              private int targetColor, tx, ty, delayMs = 0;
+              private static final int TOL = 40;
+
+              private int dp(int v) {
+                  return (int) (v * getResources().getDisplayMetrics().density + 0.5f);
+              }
+
+              @Override
+              protected void onServiceConnected() {
+                  wm = (WindowManager) getSystemService(Context.WINDOW_SERVICE);
+                  buildPanel();
+              }
+
+              @Override public void onAccessibilityEvent(AccessibilityEvent event) { }
+              @Override public void onInterrupt() { }
+
+              @Override
+              public void onDestroy() {
+                  super.onDestroy();
+                  h.removeCallbacksAndMessages(null);
+                  try { wm.removeView(panel); } catch (Exception ignored) { }
+              }
+
+              private TextView label(String s) {
+                  TextView t = new TextView(this);
+                  t.setText(s);
+                  t.setTextColor(Color.WHITE);
+                  t.setTextSize(13);
+                  t.setPadding(dp(4), dp(4), dp(4), dp(4));
+                  return t;
+              }
+
+              private Button btn(String s, View.OnClickListener l) {
+                  Button b = new Button(this);
+                  b.setText(s);
+                  b.setAllCaps(false);
+                  b.setTextSize(13);
+                  b.setMinWidth(0);
+                  b.setMinimumWidth(0);
+                  b.setPadding(dp(10), 0, dp(10), 0);
+                  b.setOnClickListener(l);
+                  return b;
+              }
+
+              private LinearLayout row() {
+                  LinearLayout r = new LinearLayout(this);
+                  r.setOrientation(LinearLayout.HORIZONTAL);
+                  r.setGravity(Gravity.CENTER_VERTICAL);
+                  return r;
+              }
+
+              private void buildPanel() {
+                  panel = new LinearLayout(this);
+                  panel.setOrientation(LinearLayout.VERTICAL);
+                  panel.setBackgroundColor(0xEE202020);
+                  panel.setPadding(dp(8), dp(8), dp(8), dp(8));
+
+                  plp = new WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.WRAP_CONTENT,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                          PixelFormat.TRANSLUCENT);
+                  plp.gravity = Gravity.TOP | Gravity.START;
+                  plp.x = dp(10);
+                  plp.y = dp(120);
+
+                  TextView title = label("☰ 감지클릭 (여기를 끌어서 이동)");
+                  title.setOnTouchListener(new View.OnTouchListener() {
+                      float dx, dy;
+                      int sx, sy;
+                      @Override
+                      public boolean onTouch(View v, MotionEvent e) {
+                          switch (e.getActionMasked()) {
+                              case MotionEvent.ACTION_DOWN:
+                                  dx = e.getRawX(); dy = e.getRawY();
+                                  sx = plp.x; sy = plp.y;
+                                  break;
+                              case MotionEvent.ACTION_MOVE:
+                                  plp.x = sx + (int) (e.getRawX() - dx);
+                                  plp.y = sy + (int) (e.getRawY() - dy);
+                                  wm.updateViewLayout(panel, plp);
+                                  break;
+                              default:
+                                  break;
+                          }
+                          return true;
+                      }
+                  });
+                  panel.addView(title);
+
+                  LinearLayout r1 = row();
+                  r1.addView(btn("💧 스포이드", v -> startPick()));
+                  swatch = new View(this);
+                  swatch.setBackgroundColor(0xFF888888);
+                  LinearLayout.LayoutParams slp = new LinearLayout.LayoutParams(dp(36), dp(36));
+                  slp.leftMargin = dp(8);
+                  r1.addView(swatch, slp);
+                  panel.addView(r1);
+
+                  LinearLayout r2 = row();
+                  r2.addView(btn("-100", v -> addMs(-100)));
+                  r2.addView(btn("-10", v -> addMs(-10)));
+                  msText = label(delayMs + " ms");
+                  r2.addView(msText);
+                  r2.addView(btn("+10", v -> addMs(10)));
+                  r2.addView(btn("+100", v -> addMs(100)));
+                  panel.addView(r2);
+
+                  btnStart = btn("감지클릭 시작", v -> toggle());
+                  panel.addView(btnStart);
+
+                  status = label("먼저 스포이드로 색을 고르세요");
+                  panel.addView(status);
+
+                  wm.addView(panel, plp);
+              }
+
+              private void addMs(int d) {
+                  delayMs = Math.max(0, delayMs + d);
+                  msText.setText(delayMs + " ms");
+              }
+
+              // ---------- 스포이드 ----------
+              private void startPick() {
+                  if (running) return;
+                  panel.setVisibility(View.GONE);
+                  final PickView pv = new PickView(this);
+                  WindowManager.LayoutParams lp = new WindowManager.LayoutParams(
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.MATCH_PARENT,
+                          WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                          WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS
+                                  | WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                          PixelFormat.TRANSLUCENT);
+                  pv.cb = (x, y) -> {
+                      h.post(() -> {
+                          try { wm.removeView(pv); } catch (Exception ignored) { }
+                      });
+                      h.postDelayed(() -> capture(bmp -> {
+                          panel.setVisibility(View.VISIBLE);
+                          if (bmp == null) {
+                              status.setText("스크린샷 실패, 다시 시도해주세요");
+                              return;
+                          }
+                          int px = Math.max(0, Math.min(x, bmp.getWidth() - 1));
+                          int py = Math.max(0, Math.min(y, bmp.getHeight() - 1));
+                          targetColor = bmp.getPixel(px, py);
+                          tx = px;
+                          ty = py;
+                          hasColor = true;
+                          bmp.recycle();
+                          swatch.setBackgroundColor(targetColor | 0xFF000000);
+                          status.setText("색 지정 완료 #" + String.format("%06X", targetColor & 0xFFFFFF));
+                      }), 250);
+                  };
+                  wm.addView(pv, lp);
+              }
+
+              static class PickView extends View {
+                  interface Cb { void done(int x, int y); }
+                  Cb cb;
+                  float sx, sy, off, density;
+                  boolean touching = false;
+                  final Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
+                  final int[] loc = new int[2];
+
+                  PickView(Context c) {
+                      super(c);
+                      density = c.getResources().getDisplayMetrics().density;
+                      off = 60 * density;
+                      setBackgroundColor(0x33000000);
+                  }
+
+                  @Override
+                  public boolean onTouchEvent(MotionEvent e) {
+                      int a = e.getActionMasked();
+                      sx = e.getRawX();
+                      sy = Math.max(0, e.getRawY() - off);
+                      touching = (a != MotionEvent.ACTION_UP && a != MotionEvent.ACTION_CANCEL);
+                      invalidate();
+                      if (a == MotionEvent.ACTION_UP && cb != null) {
+                          cb.done((int) sx, (int) sy);
+                      }
+                      return true;
+                  }
+
+                  @Override
+                  protected void onDraw(Canvas c) {
+                      getLocationOnScreen(loc);
+                      p.setStyle(Paint.Style.FILL);
+                      p.setColor(Color.WHITE);
+                      p.setTextSize(18 * density);
+                      c.drawText("색을 고를 곳에 십자가를 맞추고 손을 떼세요", 24 * density, 120 * density, p);
+                      if (touching) {
+                          float cx = sx - loc[0];
+                          float cy = sy - loc[1];
+                          float r = 14 * density;
+                          p.setStyle(Paint.Style.STROKE);
+                          p.setColor(Color.BLACK);
+                          p.setStrokeWidth(5);
+                          c.drawCircle(cx, cy, r, p);
+                          c.drawLine(cx - r * 1.6f, cy, cx + r * 1.6f, cy, p);
+                          c.drawLine(cx, cy - r * 1.6f, cx, cy + r * 1.6f, p);
+                          p.setColor(Color.WHITE);
+                          p.setStrokeWidth(2);
+                          c.drawCircle(cx, cy, r, p);
+                          c.drawLine(cx - r * 1.6f, cy, cx + r * 1.6f, cy, p);
+                          c.drawLine(cx, cy - r * 1.6f, cx, cy + r * 1.6f, p);
+                      }
+                  }
+              }
+
+              // ---------- 감지 ----------
+              private void toggle() {
+                  if (running) {
+                      stopAll("중지됨");
+                      return;
+                  }
+                  if (!hasColor) {
+                      status.setText("먼저 스포이드로 색을 고르세요");
+                      return;
+                  }
+                  running = true;
+                  btnStart.setText("중지");
+                  status.setText("감지 중...");
+                  tick();
+              }
+
+              private void stopAll(String msg) {
+                  running = false;
+                  h.removeCallbacksAndMessages(null);
+                  btnStart.setText("감지클릭 시작");
+                  status.setText(msg);
+              }
+
+              private void tick() {
+                  if (!running) return;
+                  capture(bmp -> {
+                      if (!running) {
+                          if (bmp != null) bmp.recycle();
+                          return;
+                      }
+                      if (bmp != null) {
+                          int px = Math.max(0, Math.min(tx, bmp.getWidth() - 1));
+                          int py = Math.max(0, Math.min(ty, bmp.getHeight() - 1));
+                          int c = bmp.getPixel(px, py);
+                          bmp.recycle();
+                          if (match(c)) {
+                              status.setText("감지! " + delayMs + "ms 후 클릭");
+                              h.postDelayed(this::doClick, delayMs);
+                              return;
+                          }
+                      }
+                      h.postDelayed(this::tick, 330);
+                  });
+              }
+
+              private boolean match(int c) {
+                  return Math.abs(Color.red(c) - Color.red(targetColor)) <= TOL
+                          && Math.abs(Color.green(c) - Color.green(targetColor)) <= TOL
+                          && Math.abs(Color.blue(c) - Color.blue(targetColor)) <= TOL;
+              }
+
+              private void doClick() {
+                  Path p = new Path();
+                  p.moveTo(tx, ty);
+                  GestureDescription g = new GestureDescription.Builder()
+                          .addStroke(new GestureDescription.StrokeDescription(p, 0, 30))
+                          .build();
+                  dispatchGesture(g, null, null);
+                  stopAll("클릭 완료!");
+              }
+
+              private void capture(final Consumer<Bitmap> cb) {
+                  try {
+                      takeScreenshot(Display.DEFAULT_DISPLAY, getMainExecutor(),
+                              new AccessibilityService.TakeScreenshotCallback() {
+                                  @Override
+                                  public void onSuccess(AccessibilityService.ScreenshotResult r) {
+                                      Bitmap out = null;
+                                      try {
+                                          HardwareBuffer hb = r.getHardwareBuffer();
+                                          Bitmap hw = Bitmap.wrapHardwareBuffer(hb, r.getColorSpace());
+                                          if (hw != null) {
+                                              out = hw.copy(Bitmap.Config.ARGB_8888, false);
+                                              hw.recycle();
+                                          }
+                                          hb.close();
+                                      } catch (Exception ignored) { }
+                                      cb.accept(out);
+                                  }
+
+                                  @Override
+                                  public void onFailure(int errorCode) {
+                                      cb.accept(null);
+                                  }
+                              });
+                  } catch (Exception e) {
+                      cb.accept(null);
+                  }
+              }
+          }
+          EOF
+
+      - name: Build debug APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Publish APK to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: 감지클릭 build ${{ github.run_number }}
+          files: app/build/outputs/apk/debug/app-debug.apk
